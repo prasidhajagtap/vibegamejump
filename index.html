@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
+<title>Poornata Jump</title>
+<style>
+  :root { --ui: rgba(255,255,255,.9); --ink:#16385b; }
+  html,body{height:100%;margin:0;background:#7cd0ff;overscroll-behavior:none;}
+  canvas{display:block;width:100vw;height:100dvh;touch-action:none;}
+  /* simple top HUD */
+  .hud{
+    position:fixed;left:0;top:0;right:0;display:flex;
+    justify-content:space-between;gap:.5rem;align-items:center;
+    padding:.4rem .6rem;font:600 14px/1.3 system-ui,Segoe UI,Roboto,sans-serif;
+    color:var(--ink);z-index:2;pointer-events:none;
+  }
+  .chip{pointer-events:auto;background:var(--ui);padding:.35rem .6rem;border-radius:999px;box-shadow:0 2px 6px rgba(0,0,0,.12)}
+  .title{position:fixed;inset:0;display:grid;place-items:center;z-index:3}
+  .card{
+    width:min(86vw,420px);background:var(--ui);color:var(--ink);
+    border-radius:16px;padding:18px 16px 12px;text-align:center;
+    box-shadow:0 12px 30px rgba(0,0,0,.18)
+  }
+  .card h1{margin:.2rem 0 .6rem;font:800 26px/1.1 ui-sans-serif,system-ui}
+  .card p{margin:.3rem 0 .9rem;font:500 14px/1.45;}
+  .btns{display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap}
+  button{
+    background:#1f7ae0;color:white;border:0;border-radius:999px;
+    padding:.6rem 1rem;font:700 14px/1 ui-sans-serif;cursor:pointer;
+    box-shadow:0 6px 16px rgba(0,0,0,.18)
+  }
+  button.secondary{background:#0f172a;color:#fff}
+  .mute{cursor:pointer}
+  @media (min-width:768px){ .card h1{font-size:32px} }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div class="hud">
+  <div class="chip">High&nbsp;Score: <span id="best">0</span></div>
+  <div class="chip">Your&nbsp;Score: <span id="score">0</span></div>
+  <div class="chip mute" id="muteBtn" title="Mute">🔊</div>
+</div>
+
+<div class="title" id="title">
+  <div class="card">
+    <h1>Poornata Jump</h1>
+    <p>One‑finger play: touch anywhere and the jumper moves toward your finger. Bounce on islands, climb high, don’t fall.</p>
+    <div class="btns">
+      <button id="playBtn">Play</button>
+      <button class="secondary" id="howBtn">How to Play</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ====== tiny asset layer (CDN sounds) ====== */
+const SFX = {
+  jump: new Audio('https://actions.google.com/sounds/v1/cartoon/wood_plank_flicks.ogg'),
+  spring: new Audio('https://actions.google.com/sounds/v1/cartoon/slide_whistle_to_drum_hit.ogg'),
+  over: new Audio('https://actions.google.com/sounds/v1/cartoon/clang_and_wobble.ogg'),
+  tick: new Audio('https://actions.google.com/sounds/v1/cartoon/pop.ogg')
+};
+Object.values(SFX).forEach(a => { a.preload = 'auto'; a.volume = 0.45; });
+
+let muted = false;
+function playSfx(a){
+  if(muted) return;
+  try { a.currentTime = 0; a.play(); } catch(e){}
+}
+
+/* ====== canvas setup with DPI scaling ====== */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function fit(){
+  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  canvas.width = Math.floor(innerWidth * dpr);
+  canvas.height = Math.floor(innerHeight * dpr);
+  canvas.style.width = '100vw';
+  canvas.style.height = '100dvh';
+  ctx.setTransform(dpr,0,0,dpr,0,0); // draw in CSS pixels
+}
+addEventListener('resize', fit, {passive:true});
+fit();
+
+/* ====== game constants ====== */
+const G = 0.35;                // gravity
+const JUMP_VY = -10.8;         // bounce velocity
+const SPRING_VY = -16.5;
+const PLAYER = { w: 36, h: 36, x: innerWidth/2, y: innerHeight*0.7, vx: 0, vy: 0 };
+const WORLD = { offsetY: 0, started:false, gameOver:false, score:0, best: +(localStorage.pj_best||0) };
+const UI = { scoreEl: document.getElementById('score'), bestEl: document.getElementById('best') };
+UI.bestEl.textContent = WORLD.best;
+
+/* platforms */
+let platforms = [];
+const PLATFORM_COUNT = 28;
+const PLATFORM_W = 68;
+const PLATFORM_H = 16;
+
+/* input: one‑finger target steering (also supports keys/mouse) */
+let touchX = null;
+let keyL=false, keyR=false;
+
+function reset(){
+  WORLD.offsetY = 0; WORLD.score = 0; WORLD.gameOver = false;
+  PLAYER.x = innerWidth/2; PLAYER.y = innerHeight*0.68; PLAYER.vx = 0; PLAYER.vy = -2;
+  platforms = [];
+  let y = innerHeight - 40;
+  for(let i=0;i<PLATFORM_COUNT;i++){
+    const gap = 60 + Math.random()*35; // vertical spacing
+    y -= gap;
+    spawnPlatform(y);
+  }
+}
+
+function spawnPlatform(y){
+  const x = 20 + Math.random()*(innerWidth - (PLATFORM_W+40));
+  const typeRand = Math.random();
+  const type = typeRand < .12 ? 'break' : (typeRand < .22 ? 'spring' : (typeRand < .36 ? 'move' : 'solid'));
+  const speed = type==='move' ? (Math.random()<.5?-1:1)*(1+Math.random()*1.2) : 0;
+  platforms.push({x,y,w:PLATFORM_W,h:PLATFORM_H,type,speed,broken:false,phase:Math.random()*Math.PI*2});
+}
+
+/* ====== draw helpers ====== */
+function drawBackground(){
+  // sky gradient
+  const grd = ctx.createLinearGradient(0,0,0,innerHeight);
+  grd.addColorStop(0,'#7cd0ff'); grd.addColorStop(1,'#bfe9ff');
+  ctx.fillStyle = grd; ctx.fillRect(0,0,innerWidth,innerHeight);
+
+  // soft clouds
+  ctx.globalAlpha = .15;
+  const cloud = (x,y,s)=>{ ctx.beginPath(); ctx.arc(x,y,s,0,Math.PI*2); ctx.arc(x+s*0.9,y+s*0.2,s*0.8,0,Math.PI*2); ctx.arc(x-s*0.9,y+s*0.2,s*0.7,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill(); };
+  for(let i=0;i<7;i++){
+    cloud((i*160 + (Date.now()/50)%160)-160, 140+(i%3)*90 - (WORLD.offsetY*0.2)%500, 36+ (i%3)*8);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPlatform(p){
+  ctx.save();
+  ctx.translate(p.x, p.y + WORLD.offsetY);
+  // floating island look
+  ctx.fillStyle = p.type==='break' ? '#a35d5d' : (p.type==='spring'?'#5daa5d':'#8db26b');
+  ctx.strokeStyle = 'rgba(0,0,0,.25)';
+  ctx.lineWidth = 2;
+  const r = 6;
+  ctx.beginPath();
+  ctx.moveTo(0+r,0);
+  ctx.arcTo(PLATFORM_W,0,PLATFORM_W,PLATFORM_H,r);
+  ctx.arcTo(PLATFORM_W,PLATFORM_H,0,PLATFORM_H,r);
+  ctx.arcTo(0,PLATFORM_H,0,0,r);
+  ctx.arcTo(0,0,PLATFORM_W,0,r);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  if(p.type==='spring'){
+    // little spring in center
+    ctx.strokeStyle='#2f4858'; ctx.lineWidth=2;
+    ctx.beginPath();
+    for(let x=PLATFORM_W/2-10;x<=PLATFORM_W/2+10;x+=4){
+      ctx.moveTo(x,6); ctx.lineTo(x+2,12);
+    }
+    ctx.stroke();
+  }
+  if(p.type==='break' && p.broken){
+    ctx.fillStyle='rgba(0,0,0,.25)'; ctx.fillRect(0,PLATFORM_H-4,PLATFORM_W,4);
+  }
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const {x,y}=PLAYER, r = 18;
+  ctx.save();
+  ctx.translate(x, y + WORLD.offsetY);
+  // body (cute bot)
+  ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fillStyle='#101826'; ctx.fill();
+  // face
+  ctx.fillStyle='#00e0ff'; ctx.fillRect(-8,-6,16,10);
+  // eyes & smile
+  ctx.fillStyle='#fff'; ctx.fillRect(-4,-3,3,3); ctx.fillRect(1,-3,3,3);
+  ctx.beginPath(); ctx.arc(0,3,4,0,Math.PI); ctx.strokeStyle='#fff'; ctx.lineWidth=2; ctx.stroke();
+  // cape-ish base
+  ctx.beginPath(); ctx.moveTo(-16,14); ctx.quadraticCurveTo(0,22,16,14); ctx.lineTo(12,20); ctx.quadraticCurveTo(0,28,-12,20); ctx.closePath();
+  ctx.fillStyle='#ffd25d'; ctx.fill();
+  ctx.restore();
+}
+
+/* ====== game update ====== */
+function update(dt){
+  // steering toward single-finger X
+  const ax = 0.6;
+  if(touchX!=null){
+    const targetVX = (Math.max(-10, Math.min(10, (touchX - PLAYER.x) * 0.15)));
+    PLAYER.vx += (targetVX - PLAYER.vx) * 0.25;
+  }else{
+    // keyboard fallback
+    let dir = (keyR?1:0) - (keyL?1:0);
+    PLAYER.vx += dir * ax * 0.6;
+    PLAYER.vx *= .98;
+  }
+
+  PLAYER.vy += G;
+  PLAYER.x += PLAYER.vx;
+  PLAYER.y += PLAYER.vy;
+
+  // wrap edges
+  if(PLAYER.x < -18) PLAYER.x = innerWidth + 18;
+  if(PLAYER.x > innerWidth + 18) PLAYER.x = -18;
+
+  // world scroll up when player goes above mid
+  const mid = innerHeight * 0.45;
+  if(PLAYER.y < mid){
+    const dy = mid - PLAYER.y;
+    PLAYER.y = mid;
+    WORLD.offsetY += dy;
+    WORLD.score += Math.floor(dy);
+    UI.scoreEl.textContent = WORLD.score;
+  }
+
+  // move & recycle platforms
+  for(let p of platforms){
+    if(p.type==='move'){
+      p.x += Math.sin((Date.now()+p.phase*1000)/650) * p.speed;
+      if(p.x < 6) p.x = 6;
+      if(p.x+PLATFORM_W > innerWidth-6) p.x = innerWidth-6-PLATFORM_W;
+    }
+  }
+  // spawn new as old go off bottom
+  const lowestY = Math.max(...platforms.map(pl => pl.y));
+  while(lowestY + WORLD.offsetY > innerHeight + 60){
+    const topMost = Math.min(...platforms.map(pl => pl.y));
+    spawnPlatform(topMost - (60 + Math.random()*35));
+  }
+  // trim ones far below
+  platforms = platforms.filter(p => p.y + WORLD.offsetY < innerHeight + 120);
+
+  // collisions (only when falling)
+  if(PLAYER.vy > 0){
+    for(let p of platforms){
+      const py = p.y + WORLD.offsetY;
+      const withinX = PLAYER.x + PLAYER.w/2 > p.x && PLAYER.x - PLAYER.w/2 < p.x + PLATFORM_W;
+      const onTop = (PLAYER.y + PLAYER.h/2) < py + 6 && (PLAYER.y + PLAYER.h/2) > py - 10;
+      if(withinX && onTop){
+        if(p.type==='break'){
+          if(!p.broken){ p.broken = true; playSfx(SFX.tick); }
+          continue;
+        }
+        PLAYER.vy = (p.type==='spring') ? SPRING_VY : JUMP_VY;
+        playSfx(p.type==='spring' ? SFX.spring : SFX.jump);
+        break;
+      }
+    }
+  }
+
+  // game over: fell below screen (relative to world)
+  if(PLAYER.y + WORLD.offsetY > innerHeight + 40){
+    WORLD.gameOver = true;
+    playSfx(SFX.over);
+    WORLD.best = Math.max(WORLD.best, WORLD.score);
+    localStorage.pj_best = WORLD.best;
+    UI.bestEl.textContent = WORLD.best;
+    showTitle(`Game Over · Score ${WORLD.score}`);
+  }
+}
+
+/* ====== render ====== */
+function render(){
+  drawBackground();
+  // platforms
+  for(let p of platforms) drawPlatform(p);
+  // player
+  drawPlayer();
+}
+
+/* ====== loop ====== */
+let last = 0, rafId = 0;
+function loop(ts){
+  const dt = Math.min(32, ts - last); last = ts;
+  if(WORLD.started && !WORLD.gameOver){
+    update(dt);
+    render();
+    rafId = requestAnimationFrame(loop);
+  }else{
+    render(); // keep background visible behind menu
+  }
+}
+
+/* ====== input handlers ====== */
+canvas.addEventListener('touchstart', e=>{
+  const t = e.changedTouches[0];
+  touchX = t.clientX;
+  e.preventDefault();
+},{passive:false});
+canvas.addEventListener('touchmove', e=>{
+  const t = e.changedTouches[0];
+  touchX = t.clientX;
+  e.preventDefault();
+},{passive:false});
+canvas.addEventListener('touchend', ()=>{ touchX = null; }, {passive:true});
+
+canvas.addEventListener('mousemove', e=>{ if(e.buttons){ touchX = e.clientX; }});
+canvas.addEventListener('mousedown', e=>{ touchX = e.clientX; });
+canvas.addEventListener('mouseup', ()=>{ touchX = null; });
+
+window.addEventListener('keydown', e=>{
+  if(e.key==='ArrowLeft' || e.key==='a') keyL=true;
+  if(e.key==='ArrowRight'|| e.key==='d') keyR=true;
+  if((e.key===' ' || e.key==='Enter') && !WORLD.started){ startGame(); }
+});
+window.addEventListener('keyup', e=>{
+  if(e.key==='ArrowLeft' || e.key==='a') keyL=false;
+  if(e.key==='ArrowRight'|| e.key==='d') keyR=false;
+});
+
+/* ====== simple title / controls ====== */
+const title = document.getElementById('title');
+const playBtn = document.getElementById('playBtn');
+const howBtn  = document.getElementById('howBtn');
+const muteBtn = document.getElementById('muteBtn');
+
+function showTitle(text){
+  title.style.display='grid';
+  title.querySelector('h1').textContent = text || 'Poornata Jump';
+}
+function hideTitle(){ title.style.display='none'; }
+
+function startGame(){
+  WORLD.started = true; WORLD.gameOver=false;
+  UI.scoreEl.textContent = '0';
+  reset();
+  hideTitle();
+  cancelAnimationFrame(rafId);
+  last = performance.now();
+  rafId = requestAnimationFrame(loop);
+}
+
+playBtn.addEventListener('click', startGame);
+howBtn.addEventListener('click', ()=>{
+  alert('Touch and hold anywhere. The jumper steers toward your finger.\n\nBounce on islands to go up. Some move, some break, some have springs.\nWraps at edges. Don’t fall!');
+});
+muteBtn.addEventListener('click', ()=>{
+  muted = !muted;
+  muteBtn.textContent = muted ? '🔇' : '🔊';
+});
+
+showTitle();
+
+/* initial paint so the menu sits over a drawn scene */
+reset(); render();
+</script>
+</body>
+</html>
